@@ -1,0 +1,156 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Class Waitlist SMS | Architecture guide</title>
+<style>
+*{box-sizing:border-box}body{margin:auto;color:#181818;background:white;font:16px/1.6 system-ui,sans-serif}main,header{width:min(1120px,100% - 32px);margin:auto}header,nav{display:flex;align-items:center;justify-content:space-between;gap:16px;flex-wrap:wrap}header{padding:16px 0;border-bottom:2px solid}a{color:inherit;text-underline-offset:4px}a:focus-visible,.scroll:focus-visible{outline:3px solid;outline-offset:4px}h1{font-size:clamp(42px,7vw,88px);line-height:1;letter-spacing:-.065em;margin:16px 0 32px}h2{font-size:32px;letter-spacing:-.04em;margin:64px 0 16px;border-top:1px solid;padding-top:16px}.eyebrow,header b,small{font:bold 13px monospace;text-transform:uppercase;letter-spacing:.1em}.eyebrow{margin-top:64px}.lead{max-width:720px;font-size:21px;color:#444}.files{display:flex;gap:16px;flex-wrap:wrap;margin:32px 0}.files a{background:#171717;color:white;padding:16px;text-decoration:none}.files a:hover{background:#444}.model{display:grid;grid-template-columns:1fr auto 1fr auto 1fr auto 1fr;align-items:center;gap:8px;background:#f3f3f3;padding:32px 16px}.model article{background:white;border:1px solid;align-self:stretch}.model b{display:block;background:#202020;color:white;padding:16px}.model div{padding:16px;font:14px/1.8 monospace}.model span{text-align:center;font:13px monospace}.model span:after{content:"⟶";display:block;font-size:26px}table{border-collapse:collapse;width:100%;text-align:left}td,th{padding:16px;border-bottom:1px solid #ccc;vertical-align:top}th{background:#eee}p,li{max-width:85ch}li{margin-bottom:16px}.scroll,pre{overflow:auto}pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#eee;padding:16px}code{overflow-wrap:anywhere}footer{border-top:2px solid;margin:64px 0;padding:16px 0}
+@media(max-width:940px){.model{grid-template-columns:1fr}.model span:after{content:"↓"}.model div{columns:2}td,th{padding:8px}}@media(max-width:480px){.model div{columns:1}}
+</style>
+<header><b>Prodesk IT / Capstone 01</b><nav aria-label="Sections"><a href="#model">ERD</a><a href="#api-guide">API</a><a href="#acceptance">QA plan</a></nav></header>
+<main><div class="eyebrow">Architecture guide &nbsp; / &nbsp; Twilio mock</div><h1>Class Waitlist SMS</h1>
+<p class="lead">One seat opens. Who gets the message? The first person in line gets a ten-minute offer. A retry keeps the same offer and the same place in line.</p>
+<div class="files"><a href="schema.sql" download>PostgreSQL schema ↓</a><a href="openapi.json" download>OpenAPI contract ↓</a><a href="https://github.com/Mahiiv/class-waitlist-sms">GitHub repository ↗</a></div>
+<h2 id="model">Entity relationships</h2><div class="model">
+<article><b>classes</b><div>id PK<br>title<br>starts_at<br>capacity<br>booked</div></article>
+<span>0..N</span>
+<article><b>entries</b><div>id PK<br>class_id FK<br>phone<br>consented_at<br>joined_at<br>state</div></article>
+<span>0..1</span>
+<article><b>jobs</b><div>id PK<br>entry_id FK,UK<br>state<br>created_at<br>due_at<br>expires_at<br>mock_sid UK</div></article>
+<span>0..3</span>
+<article><b>attempts</b><div>job_id PK,FK<br>attempt_no PK<br>tried_at<br>outcome</div></article>
+</div><p><strong>receipts</strong> · Composite key (actor_id, request_key) · request_mac, status, response, recorded_at</p>
+<p>PK = primary key · FK = foreign key · UK = unique key</p>
+<p>Each class represents one scheduled session. A waitlist entry can have one job, and a job can have up to three attempts. Receipts are independent because retries can target any write. Staff identities come from the authentication service.</p>
+<h2 id="dispatch-rules">Dispatch rules</h2>
+<ol type="1">
+<li><strong>Join.</strong> Staff select a full upcoming class. Require explicit SMS consent and a normalized international phone number. Stamp consent on the server. Reject duplicate active entries with 409. A person who leaves may rejoin at the back.</li>
+<li><strong>Release.</strong> Lock the class row for every mutation. Booked seats include external bookings and accepted offers. Release an external booking only when booked exceeds the count of accepted entries. Withdrawing an accepted entry decrements booked instead. Cancel pending jobs on withdrawal.</li>
+<li><strong>Reserve.</strong> Run a tick every 15 seconds and after a release, withdrawal or manual dispatch. Expire overdue offers first and cancel unsent jobs. Available seats equal capacity minus booked minus live offers. Select waiting entries by joined_at then id. Change each selected row to offered and insert one job in the same transaction. Hold until the earlier of 10 minutes or class start. At class start expire all remaining waiting and offered entries.</li>
+<li><strong>Simulate.</strong> Process due jobs under the same class lock. Recheck consent, state and deadline. The local mock returns success by default, with scripted outcomes in tests. Record the attempt and deterministic MOCK-{jobId} SID atomically on success. Never call a messaging provider. Retry temporary failures after 30 then 120 seconds. A permanent failure or third unsuccessful attempt makes the job dead and entry failed. Release its hold for the next tick. If a retry would miss the deadline, expire at the deadline without sending.</li>
+<li><strong>Accept.</strong> Only a sent, unexpired offer can be accepted. Under lock, check database time strictly before expiry, mark accepted and increment booked once. A sent job remains historical if the entry later expires or leaves. Cross-table capacity and state transitions require the future transaction layer.</li>
+</ol>
+<h2 id="api-guide">API guide</h2>
+<p>Use JSON under <code>/v1</code> with bearer authentication. Staff and managers may read and manage entries. Only managers create classes. Managers and a scoped scheduler can dispatch. Each POST requires a UUID <code>Idempotency-Key</code>.</p>
+<div class="scroll" tabindex="0" role="region" aria-label="Scrollable reference table"><table>
+<thead>
+<tr class="header">
+<th>Method</th>
+<th>Path</th>
+<th>Input</th>
+<th>Success</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td>GET</td>
+<td>/classes</td>
+<td>None</td>
+<td>200 upcoming sessions</td>
+</tr>
+<tr class="even">
+<td>POST</td>
+<td>/classes</td>
+<td>title, starts_at, capacity, booked</td>
+<td>201 class</td>
+</tr>
+<tr class="odd">
+<td>GET</td>
+<td>/classes/{classId}/entries</td>
+<td>Optional entryId filter</td>
+<td>200 masked list</td>
+</tr>
+<tr class="even">
+<td>POST</td>
+<td>/classes/{classId}/entries</td>
+<td>phone, consent</td>
+<td>201 entry</td>
+</tr>
+<tr class="odd">
+<td>POST</td>
+<td>/classes/{classId}/release</td>
+<td>No body</td>
+<td>200 class</td>
+</tr>
+<tr class="even">
+<td>POST</td>
+<td>/entries/{entryId}/decision</td>
+<td>action = accept or leave</td>
+<td>200 entry</td>
+</tr>
+<tr class="odd">
+<td>POST</td>
+<td>/classes/{classId}/dispatch</td>
+<td>No body</td>
+<td>200 counts for this tick</td>
+</tr>
+<tr class="even">
+<td>GET</td>
+<td>/classes/{classId}/jobs</td>
+<td>None</td>
+<td>200 job history</td>
+</tr>
+</tbody>
+</table></div>
+<p>For example, a dispatch with one open seat and two people waiting can return <code>{"offered":1,"sent":1,"failed":0,"retrying":0}</code>. The second person stays in line. With no work all counters are zero. Lists return <code>{"items":[]}</code> when empty.</p>
+<p><strong>Replay.</strong> Serialize requests by actor and key before taking the class lock. Compare a keyed digest of method, path and canonical body. Return the stored status and masked body on an exact replay. Reject changed payloads with 409. Commit the receipt with the mutation. Roll back both on failure. Retain receipts for 24 hours and require a refresh before retrying older actions.</p>
+<p><strong>Errors.</strong> Return 400 for malformed requests, 401 for missing identity, 403 for forbidden actions, 404 for missing resources, 409 for conflicts, 422 for invalid fields and 503 for transient failures. Example 422 response follows.</p>
+<div class="sourceCode" id="cb1"><pre class="sourceCode json"><code class="sourceCode json"><span id="cb1-1"><a href="#cb1-1" aria-hidden="true" tabindex="-1"></a><span class="fu">{</span><span class="dt">&quot;code&quot;</span><span class="fu">:</span><span class="st">&quot;INVALID_INPUT&quot;</span><span class="fu">,</span><span class="dt">&quot;message&quot;</span><span class="fu">:</span><span class="st">&quot;Check the highlighted fields.&quot;</span><span class="fu">,</span><span class="dt">&quot;fields&quot;</span><span class="fu">:{</span><span class="dt">&quot;phone&quot;</span><span class="fu">:</span><span class="st">&quot;Enter a country code and 8 to 15 digits in total.&quot;</span><span class="fu">}}</span></span></code></pre></div>
+<p><strong>Data handling.</strong> Use UTC timestamps, parameterized queries and server-side validation. Trim text and reject markup, control characters and invalid formats before storing state. Keep raw phones in the restricted entries table only, encrypt storage and expose only the last four digits. Use synthetic numbers for this exercise. No real SMS credentials are needed.</p>
+
+<h2 id="acceptance">Acceptance plan</h2> <p>Run these scenarios during implementation with a fake clock, a fresh database and a local mock. The architecture tests currently check the contracts, selected database constraints and presence of these review cases. Browser checks remain pending.</p>
+<div class="scroll" tabindex="0" role="region" aria-label="Scrollable reference table"><table>
+<thead>
+<tr class="header">
+<th>Case</th>
+<th>Action and expected evidence</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td>Primary task</td>
+<td>Choose a full class, enter a synthetic international phone and confirm consent. Show one waiting entry immediately after 201. Release one seat and run dispatch. Show one sent mock job with a masked destination. Verify zero requests to Twilio.</td>
+</tr>
+<tr class="even">
+<td>FIFO</td>
+<td>Join A then B at the same time. Race two dispatchers for one seat. Only the lower entry ID gets an offer. Accept once and verify booked equals capacity.</td>
+</tr>
+<tr class="odd">
+<td>Expiry</td>
+<td>Advance to the exact deadline. Reject acceptance with 409, expire A and offer the seat to B. Never send after class start.</td>
+</tr>
+<tr class="even">
+<td>Retry</td>
+<td>Simulate temporary, temporary, success. Expect three attempts at 0, 30 and 150 seconds and one SID. Repeat with three failures and verify release. Leave before retry and verify silence.</td>
+</tr>
+<tr class="odd">
+<td>Empty</td>
+<td>Clear the list and then search for an absent ID. Both return 200 with an empty items array. Announce “No data found” and offer Clear search.</td>
+</tr>
+<tr class="even">
+<td>Connectivity</td>
+<td>Throttle to slow 3G. Show a visible spinner and live status immediately for every pending operation. Disable duplicate submit. Drop the response after commit. Keep the form in memory, label stale results, retry with the same key and verify one record. Never report offline success.</td>
+</tr>
+<tr class="odd">
+<td>Invalid</td>
+<td>Submit blank, malformed phone, missing consent and invalid capacity. Block submission, focus first error and use aria-invalid with aria-describedby, descriptive text and the approved red error border. Repeat against the API for 422 field errors.</td>
+</tr>
+<tr class="even">
+<td>XSS</td>
+<td>Paste markup and control characters into every text field including search. Reject before application state, storage or logging. Validate again on server, bind SQL parameters and render plain text only.</td>
+</tr>
+<tr class="odd">
+<td>Access</td>
+<td>Require 401 without identity and 403 for unauthorized actions. Confirm masked responses and no phone numbers in logs or receipts.</td>
+</tr>
+<tr class="even">
+<td>Accessibility</td>
+<td>Complete the flow by keyboard using Tab, Enter, Space and Shift+Tab. Check focus visibility, accessible names, screen reader announcements and 200% zoom. Save a Lighthouse accessibility report scoring 100/100 for each view before release.</td>
+</tr>
+<tr class="odd">
+<td>Analytics</td>
+<td>On each successful primary action, log exactly once per logical action even after replay. No ping on validation failure. Use the literal below.</td>
+</tr>
+</tbody>
+</table></div>
+<p><code>[Analytics] User interacted with Class Waitlist SMS Notification Job (Twilio Mock)</code></p>
+<p>Use neutral design tokens with 16px control padding and 32px section gaps. Reserve the semantic error token for invalid fields. Give each control a visible label and an equivalent accessible name.</p>
+
+<footer>Design review only · No live bookings or SMS delivery</footer></main></html>
